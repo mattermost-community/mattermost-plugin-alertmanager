@@ -57,14 +57,17 @@ func TestSiteURLRejectsUnsafeCharacters(t *testing.T) {
 		{"https://mm.example.com/a\u00a0x", "https://mm.example.com/a%C2%A0x"},
 		{"https://mm.example.com/a\x0cx", placeholder},
 		{"mm.example.com", placeholder},
-		{"https://mm.example.com/x)[evil](https://evil", placeholder},
-		{"https://mm.example.com/{{ .Labels.secret }}", placeholder},
-		{"https://mm.example.com/'x", placeholder},
-		{"https://mm.example.com/\"x", placeholder},
-		{"https://mm.example.com/`x`", placeholder},
-		{"https://mm.example.com/\\x", placeholder},
-		{"https://mm.example.com/<x>", placeholder},
-		{"https://mm.example.com/a b", placeholder},
+		{"https://mm.example.com/x)[evil](https://evil", "https://mm.example.com/x%29%5Bevil%5D%28https://evil"},
+		{"https://mm.example.com/{{ .Labels.secret }}", "https://mm.example.com/%7B%7B%20.Labels.secret%20%7D%7D"},
+		{"https://chat.bücher.de/o'brien", "https://chat.xn--bcher-kva.de/o%27brien"},
+		{"https://mm.example.com/\"x", "https://mm.example.com/%22x"},
+		{"https://mm.example.com/`x`", "https://mm.example.com/%60x%60"},
+		{"https://mm.example.com/\\x", "https://mm.example.com/%5Cx"},
+		{"https://mm.example.com/<x>", "https://mm.example.com/%3Cx%3E"},
+		{"https://mm.example.com/a b", "https://mm.example.com/a%20b"},
+		{"https://mm.example.com){{ .Labels.secret }}", placeholder},
+		{"https://mm example.com", placeholder},
+		{"https://mm.example.com/a\x7fb", placeholder},
 		{"https://mm.example.com/\nx", placeholder},
 	}
 	for _, tc := range cases {
@@ -79,14 +82,14 @@ func TestSiteURLRejectsUnsafeCharacters(t *testing.T) {
 func TestUnsafeSiteURLWarnsOncePerValue(t *testing.T) {
 	warns := 0
 	p := &Plugin{}
-	p.API = fixedSiteURLAPI{url: "https://mm.example.com/{x}", warns: &warns}
+	p.API = fixedSiteURLAPI{url: "https://mm.example.com/?x", warns: &warns}
 	for range 3 {
 		p.siteURL()
 	}
 	if warns != 1 {
 		t.Errorf("unsafe SiteURL logged %d warnings, want 1", warns)
 	}
-	p.API = fixedSiteURLAPI{url: "https://mm.example.com/(y)", warns: &warns}
+	p.API = fixedSiteURLAPI{url: "https://mm.example.com/#y", warns: &warns}
 	p.siteURL()
 	p.siteURL()
 	if warns != 2 {
@@ -104,10 +107,15 @@ func TestUnsafeSiteURLWarnsOncePerValue(t *testing.T) {
 
 func TestHostileSiteURLCannotBreakRunbookLink(t *testing.T) {
 	p := &Plugin{}
-	p.API = fixedSiteURLAPI{url: "https://mm.example.com/x){{ .Labels.secret }}"}
-	out := renderReceiverYAML("high-cpu-usage--t-c", "https://mm.example/hooks/x", "alerts", p.runbookDefaultURL("high-cpu-usage"), p.siteURL()+webhookIconURL)
-	if strings.Contains(out, ".Labels.secret") || !strings.Contains(out, "(https://CHANGE-ME-mattermost-site-url/plugins/") {
-		t.Errorf("hostile SiteURL reached the receiver template:\n%s", out)
+	for _, tc := range []struct{ siteURL, wantLink string }{
+		{"https://mm.example.com/x){{ .Labels.secret }}", "(https://mm.example.com/x%29%7B%7B%20.Labels.secret%20%7D%7D/plugins/"},
+		{"https://mm.example.com){{ .Labels.secret }}", "(https://CHANGE-ME-mattermost-site-url/plugins/"},
+	} {
+		p.API = fixedSiteURLAPI{url: tc.siteURL}
+		out := renderReceiverYAML("high-cpu-usage--t-c", "https://mm.example/hooks/x", "alerts", p.runbookDefaultURL("high-cpu-usage"), p.siteURL()+webhookIconURL)
+		if strings.Contains(out, "{{ .Labels.secret") || !strings.Contains(out, tc.wantLink) {
+			t.Errorf("hostile SiteURL %q reached the receiver template:\n%s", tc.siteURL, out)
+		}
 	}
 }
 

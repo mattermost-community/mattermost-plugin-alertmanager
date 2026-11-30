@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"golang.org/x/net/idna"
 
@@ -333,9 +332,9 @@ var safeSiteURL = regexp.MustCompile(`^https?://[A-Za-z0-9._~:/\[\]@!$&*+,;=%-]+
 const siteURLPlaceholder = "https://CHANGE-ME-mattermost-site-url"
 
 // normalizeSiteURL turns an internationalized host into punycode and
-// percent-encodes non-ASCII bytes after it, so a valid non-ASCII SiteURL
-// passes safeSiteURL. ASCII is left alone for safeSiteURL to judge, and a host
-// that is not a valid domain is returned as is for it to reject.
+// percent-encodes every path byte safeSiteURL would reject, so a valid SiteURL
+// such as https://chat.bücher.de/o'brien still gets real links. ? and # are
+// kept for safeSiteURL to reject, and so is a host that is not a valid domain.
 func normalizeSiteURL(raw string) string {
 	scheme, rest, ok := strings.Cut(raw, "://")
 	if !ok {
@@ -367,14 +366,22 @@ func normalizeSiteURL(raw string) string {
 
 	var b strings.Builder
 	for i := 0; i < len(tail); i++ {
-		if c := tail[i]; c >= utf8.RuneSelf {
-			fmt.Fprintf(&b, "%%%02X", c)
-		} else {
+		c := tail[i]
+		if c < 0x20 || c == 0x7f {
+			return raw
+		}
+		if c == '?' || c == '#' || strings.IndexByte(siteURLPathBytes, c) >= 0 {
 			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", c)
 		}
 	}
 	return scheme + "://" + host + b.String()
 }
+
+// siteURLPathBytes are the path bytes safeSiteURL allows, minus [ ], which are
+// only for IPv6 hosts.
+const siteURLPathBytes = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~:/@!$&*+,;=%-"
 
 // siteURL returns the configured Mattermost SiteURL with trailing
 // slash trimmed, or a clearly-bogus placeholder if SiteURL is unset or
