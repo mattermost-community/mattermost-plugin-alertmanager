@@ -7,7 +7,7 @@ require (
 	github.com/go-openapi/strfmt v0.27.4
 	github.com/hako/durafmt v0.0.0-20210608085754-5c1018a4e16b
 	github.com/mattermost/mattermost/server/public v0.6.1
-	github.com/prometheus/alertmanager v0.35.0
+	github.com/prometheus/alertmanager v0.35.1
 	github.com/prometheus/common v0.74.0
 	github.com/stretchr/testify v1.12.1
 	gopkg.in/yaml.v3 v3.0.1
