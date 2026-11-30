@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -81,9 +82,7 @@ spec:
     # Gate on the group's known alerts (not runbook=~".+", which leaks other
     # categories in). Update alongside routes: below.
     matchers:
-      - name: {{PARENT_LABEL}}
-        value: "{{PARENT_MATCH}}"
-        matchType: "=~"
+{{PARENT_MATCHERS}}
     # alertname alone merges every pod into one post. namespace and pod
     # split those. Alerts that do not carry the labels stay one group,
     # because the missing values are empty for every instance.
@@ -103,6 +102,32 @@ type crdReceiverSpec struct {
 	runbookDefaultURL string // plugin-hosted runbook fallback URL
 	iconURL           string // bot avatar URL
 	kind              receiverKind
+	mmNamespace       string // pack receivers only; see alertConfig.MMNamespace
+}
+
+func (m packMatcher) matchType() string {
+	if m.regex {
+		return "=~"
+	}
+	return "="
+}
+
+// crdParentMatchers renders matchers in the block form the parent route uses.
+func crdParentMatchers(matchers []packMatcher) string {
+	var b strings.Builder
+	for _, m := range matchers {
+		fmt.Fprintf(&b, "      - name: %s\n        value: %q\n        matchType: %q\n", m.name, m.value, m.matchType())
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// crdFlowMatchers renders matchers in the one-line form sub-routes use.
+func crdFlowMatchers(matchers []packMatcher) string {
+	parts := make([]string, len(matchers))
+	for i, m := range matchers {
+		parts[i] = fmt.Sprintf("{name: %s, value: %q, matchType: %q}", m.name, m.value, m.matchType())
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
 }
 
 // indentBlock prefixes every non-empty line of s with prefix. Blank lines stay
@@ -177,7 +202,7 @@ func renderAlertmanagerConfig(crName, namespace, fallbackReceiver string, specs 
 	var subroutes, receivers strings.Builder
 	slugs := make([]string, 0, len(specs))
 	var customNames []string
-	packMatch := ""
+	var packParent []packMatcher
 
 	for _, s := range specs {
 		// The fallback receiver (no runbook slug) gets no sub-route and a
@@ -187,14 +212,14 @@ func renderAlertmanagerConfig(crName, namespace, fallbackReceiver string, specs 
 			continue
 		}
 		if s.kind == kindPack {
-			match, err := packAlertRegex()
+			matchers, err := packMatchers(alertConfig{MMNamespace: s.mmNamespace})
 			if err != nil {
 				continue
 			}
-			packMatch = match
+			packParent = mergePackParent(packParent, matchers)
 			fmt.Fprintf(&subroutes,
-				"      - matchers: [{name: alertname, value: %q, matchType: \"=~\"}]\n        receiver: %s\n        continue: true\n",
-				match, s.name)
+				"      - matchers: %s\n        receiver: %s\n        continue: true\n",
+				crdFlowMatchers(matchers), s.name)
 			receivers.WriteString(renderCRDReceiver(s))
 			continue
 		}
@@ -242,13 +267,14 @@ func renderAlertmanagerConfig(crName, namespace, fallbackReceiver string, specs 
 	// alert and dumps it into this group's fallback receiver (broad auto-routing).
 	// Use a sentinel no real slug (nor an absent label) can match, so the CR stays
 	// inert until the operator wires a route for the custom receiver.
-	parentLabel, parentMatch := "runbook", "^__mm_no_runbook_routes__$"
+	parentMatch := "^__mm_no_runbook_routes__$"
 	if len(slugs) > 0 {
 		parentMatch = "^(" + strings.Join(slugs, "|") + ")$"
 	}
+	parent := []packMatcher{{name: "runbook", value: parentMatch, regex: true}}
 	// A pack has no runbook label, so its CR gates on the pack's alert names.
-	if packMatch != "" {
-		parentLabel, parentMatch = "alertname", packMatch
+	if packParent != nil {
+		parent = packParent
 	}
 
 	// Emit the routes: key. With live sub-routes, list them under `routes:`. A
@@ -256,7 +282,7 @@ func renderAlertmanagerConfig(crName, namespace, fallbackReceiver string, specs 
 	// spec.route.routes as an array; a comment-only body would decode to null and
 	// fail schema validation) and keep the editable stub as trailing comments.
 	routesBlock := "    routes:\n" + subroutes.String()
-	if len(slugs) == 0 && packMatch == "" {
+	if len(slugs) == 0 && packParent == nil {
 		routesBlock = "    routes: []\n" + subroutes.String()
 	}
 
@@ -265,11 +291,21 @@ func renderAlertmanagerConfig(crName, namespace, fallbackReceiver string, specs 
 		"{{CR_NAME}}", crName,
 		"{{NAMESPACE}}", namespace,
 		"{{FALLBACK}}", fallbackReceiver,
-		"{{PARENT_LABEL}}", parentLabel,
-		"{{PARENT_MATCH}}", parentMatch,
+		"{{PARENT_MATCHERS}}", crdParentMatchers(parent),
 		"{{ROUTES_BLOCK}}", routesBlock,
 		"{{RECEIVERS}}", receivers.String(),
 	).Replace(crdEnvelope)
+}
+
+// mergePackParent keeps the parent route's matchers common to every pack
+// receiver in the CR: a namespace matcher stays only if they all share it.
+func mergePackParent(parent, next []packMatcher) []packMatcher {
+	if parent == nil {
+		return next
+	}
+	return slices.DeleteFunc(slices.Clone(parent), func(m packMatcher) bool {
+		return !slices.Contains(next, m)
+	})
 }
 
 // renderWebhookSecret renders the companion Secret an AlertmanagerConfig's

@@ -205,9 +205,13 @@ func (p *Plugin) createAddReceivers(args *model.CommandArgs, req addRequest, des
 	// that, silently skipping the second team's add. Walk current config once.
 	current := p.getConfiguration().AlertConfigs
 	existingInThisChannel := make(map[string]bool)
-	for _, c := range current {
+	var existingPack *alertConfig
+	for i, c := range current {
 		if c.Team == team && c.Channel == channel {
 			existingInThisChannel[c.Name] = true
+			if c.resolvedKind() == kindPack {
+				existingPack = &current[i]
+			}
 		}
 	}
 
@@ -221,7 +225,11 @@ func (p *Plugin) createAddReceivers(args *model.CommandArgs, req addRequest, des
 	for _, slug := range req.slugs {
 		receiverName := receiverNameForChannel(slug, team, channel)
 		if existingInThisChannel[receiverName] || existingInThisChannel[slug] {
-			results = append(results, scaffoldResult{receiverName, "skipped", "already exists"})
+			detail := "already exists"
+			if slug == packReceiverSlug && existingPack != nil && req.mmTarget != nil {
+				detail = packSkipDetail(*existingPack, req.mmTarget.namespace)
+			}
+			results = append(results, scaffoldResult{receiverName, "skipped", detail})
 			continue
 		}
 		newSlugs = append(newSlugs, slug)
@@ -252,6 +260,10 @@ func (p *Plugin) createAddReceivers(args *model.CommandArgs, req addRequest, des
 	now := time.Now().UTC()
 	for _, slug := range newSlugs {
 		receiverName := receiverNameForChannel(slug, team, channel)
+		var mmNamespace string
+		if slug == packReceiverSlug && req.mmTarget != nil {
+			mmNamespace = req.mmTarget.namespace
+		}
 		newEntries = append(newEntries, alertConfig{
 			Name:                     receiverName,
 			Team:                     team,
@@ -261,6 +273,7 @@ func (p *Plugin) createAddReceivers(args *model.CommandArgs, req addRequest, des
 			GroupName:                req.groupName,
 			Kind:                     kindFor(slug),
 			Pack:                     packFor(slug),
+			MMNamespace:              mmNamespace,
 			WebhookHostOverride:      req.webhookHostOverride,
 			LastRotatedAt:            now,
 			RotationRemindersEnabled: req.rotationOptIn,

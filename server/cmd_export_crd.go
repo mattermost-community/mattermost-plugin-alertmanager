@@ -147,6 +147,7 @@ func (p *Plugin) assembleCRDManifest(scoped []alertConfig, namespace string) (st
 			runbookDefaultURL: p.runbookDefaultURL(slug),
 			iconURL:           p.siteURL() + webhookIconURL,
 			kind:              ac.resolvedKind(),
+			mmNamespace:       ac.MMNamespace,
 		})
 	}
 

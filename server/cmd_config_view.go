@@ -123,6 +123,11 @@ func (p *Plugin) handleConfig(args *model.CommandArgs) (string, error) {
 	switch match.resolvedKind() {
 	case kindPack:
 		b.WriteString(fmt.Sprintf("- **Runbooks:** [one per alert](%s)\n", packRunbookPageURL(runbookURL, packRunbookLanding)))
+		if match.MMNamespace != "" {
+			b.WriteString(fmt.Sprintf("- **Namespace:** `%s`\n", match.MMNamespace))
+		} else {
+			b.WriteString(unscopedPackNote([]alertConfig{*match}))
+		}
 	case kindCustom:
 		b.WriteString("- **Runbook:** only when the alert sets a `runbook_url` annotation\n")
 	default:

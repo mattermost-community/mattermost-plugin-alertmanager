@@ -5,11 +5,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/net/idna"
 
 	"github.com/mattermost/mattermost/server/public/model"
 )
@@ -327,6 +332,50 @@ var safeSiteURL = regexp.MustCompile(`^https?://[A-Za-z0-9._~:/\[\]@!$&*+,;=%-]+
 
 const siteURLPlaceholder = "https://CHANGE-ME-mattermost-site-url"
 
+// normalizeSiteURL turns an internationalized host into punycode and
+// percent-encodes non-ASCII bytes after it, so a valid non-ASCII SiteURL
+// passes safeSiteURL. ASCII is left alone for safeSiteURL to judge, and a host
+// that is not a valid domain is returned as is for it to reject.
+func normalizeSiteURL(raw string) string {
+	scheme, rest, ok := strings.Cut(raw, "://")
+	if !ok {
+		return raw
+	}
+	authority, tail := rest, ""
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		authority, tail = rest[:i], rest[i:]
+	}
+	u, err := url.Parse(scheme + "://" + authority)
+	if err != nil || u.Hostname() == "" {
+		return raw
+	}
+	host := u.Hostname()
+	if net.ParseIP(host) == nil {
+		if host, err = idna.Lookup.ToASCII(host); err != nil {
+			return raw
+		}
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port := u.Port(); port != "" {
+		host += ":" + port
+	}
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		host = authority[:at+1] + host
+	}
+
+	var b strings.Builder
+	for i := 0; i < len(tail); i++ {
+		if c := tail[i]; c >= utf8.RuneSelf {
+			fmt.Fprintf(&b, "%%%02X", c)
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return scheme + "://" + host + b.String()
+}
+
 // siteURL returns the configured Mattermost SiteURL with trailing
 // slash trimmed, or a clearly-bogus placeholder if SiteURL is unset or
 // unsafe. The placeholder shows up in rendered YAML so an admin pasting
@@ -336,7 +385,7 @@ func (p *Plugin) siteURL() string {
 	if cfg == nil || cfg.ServiceSettings.SiteURL == nil {
 		return siteURLPlaceholder
 	}
-	trimmed := strings.TrimRight(*cfg.ServiceSettings.SiteURL, "/")
+	trimmed := normalizeSiteURL(strings.TrimRight(*cfg.ServiceSettings.SiteURL, "/"))
 	if trimmed == "" {
 		return siteURLPlaceholder
 	}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -513,11 +514,12 @@ func packCRDSpecs() []crdReceiverSpec {
 	return []crdReceiverSpec{
 		{name: "ops-alerts-fallback", channel: "ops-alerts", secretName: "alertmanager-webhook-ops-alerts"},
 		{
-			slug:       packReceiverSlug,
-			name:       "mattermost-server--ops-alerts",
-			channel:    "ops-alerts",
-			secretName: "alertmanager-webhook-ops-alerts",
-			kind:       kindPack,
+			slug:        packReceiverSlug,
+			name:        "mattermost-server--ops-alerts",
+			channel:     "ops-alerts",
+			secretName:  "alertmanager-webhook-ops-alerts",
+			kind:        kindPack,
+			mmNamespace: "mattermost",
 		},
 	}
 }
@@ -555,20 +557,47 @@ func TestPackAlertmanagerConfig(t *testing.T) {
 	if route.Receiver != "ops-alerts-fallback" {
 		t.Fatalf("parent receiver = %q", route.Receiver)
 	}
-	if len(route.Matchers) != 1 || route.Matchers[0].Name != "alertname" || route.Matchers[0].MatchType != "=~" {
-		t.Fatalf("parent must gate on alertname, got %+v", route.Matchers)
+	// runbook="" keeps the group rule that shares MattermostWebSocketDrop's
+	// name out of the pack channel.
+	want := []string{"alertname=~", "runbook=", "namespace=mattermost"}
+	var got []string
+	for _, m := range route.Matchers {
+		v := m.Value
+		if m.MatchType == "=~" {
+			v = ""
+		}
+		got = append(got, m.Name+m.MatchType+v)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("parent matchers = %v, want %v", got, want)
 	}
 	if len(route.Routes) != 1 || route.Routes[0].Receiver != "mattermost-server--ops-alerts" {
 		t.Fatalf("sub-routes = %+v", route.Routes)
 	}
-	if route.Routes[0].Matchers[0].Value != route.Matchers[0].Value {
-		t.Fatal("sub-route and parent gate disagree on the alert names")
+	if !reflect.DeepEqual(route.Routes[0].Matchers, route.Matchers) {
+		t.Fatalf("sub-route %+v and parent %+v disagree", route.Routes[0].Matchers, route.Matchers)
 	}
 	if len(cr.Spec.Receivers) != 2 {
 		t.Fatalf("want fallback plus pack receiver, got %d", len(cr.Spec.Receivers))
 	}
-	if strings.Contains(out, "runbook") && strings.Contains(out, "name: runbook") {
-		t.Fatal("pack CR must not gate on a runbook label")
+}
+
+// Two packs watching different namespaces share one parent, so it keeps only
+// what they have in common and each sub-route does the namespace split.
+func TestPackCRDParentDropsMixedNamespaces(t *testing.T) {
+	specs := packCRDSpecs()
+	other := specs[1]
+	other.name, other.mmNamespace = "mattermost-server--ops-alerts-b", "mattermost-b"
+	out := renderAlertmanagerConfig("cr", "monitoring", "ops-alerts-fallback", append(specs, other))
+
+	parent, routes, _ := strings.Cut(out, "routes:")
+	if strings.Contains(parent, "name: namespace") {
+		t.Fatalf("parent must not pin one namespace:\n%s", parent)
+	}
+	for _, want := range []string{`{name: namespace, value: "mattermost", matchType: "="}`, `{name: namespace, value: "mattermost-b", matchType: "="}`} {
+		if !strings.Contains(routes, want) {
+			t.Errorf("sub-routes missing %s", want)
+		}
 	}
 }
 
@@ -1036,5 +1065,65 @@ func TestFilterKeepsEachCommentWithItsAlert(t *testing.T) {
 	alert := strings.Index(out, "- alert: MattermostDBSlowQuery")
 	if idx < 0 || alert < 0 || idx > alert {
 		t.Fatalf("MattermostDBSlowQuery lost its comment:\n%s", out)
+	}
+}
+
+func TestPackRoutesYAMLScopesNamespace(t *testing.T) {
+	scoped := alertConfig{Name: "mattermost-server--a", Kind: kindPack, Pack: packReceiverSlug, MMNamespace: "mm-a"}
+	legacy := alertConfig{Name: "mattermost-server--b", Kind: kindPack, Pack: packReceiverSlug}
+	out := packRoutesYAML([]alertConfig{scoped, legacy})
+
+	var routes []struct {
+		Matchers []string `yaml:"matchers"`
+		Receiver string   `yaml:"receiver"`
+	}
+	if err := yaml.Unmarshal([]byte(out), &routes); err != nil {
+		t.Fatalf("routes are not valid YAML: %v\n%s", err, out)
+	}
+	if len(routes) != 2 {
+		t.Fatalf("want two routes, got %d:\n%s", len(routes), out)
+	}
+	if got := routes[0].Matchers[1:]; !slices.Equal(got, []string{`runbook=""`, `namespace="mm-a"`}) {
+		t.Errorf("scoped route matchers = %v", got)
+	}
+	if got := routes[1].Matchers[1:]; !slices.Equal(got, []string{`runbook=""`}) {
+		t.Errorf("legacy route matchers = %v", got)
+	}
+	if !strings.Contains(out, "predates mm-namespace") {
+		t.Error("legacy route should carry the rescope note")
+	}
+}
+
+func TestPackSkipDetail(t *testing.T) {
+	name := "mattermost-server--team-chan"
+	for _, tc := range []struct {
+		existing, want string
+	}{
+		{"mm-a", "already exists"},
+		{"", "config remove " + name},
+		{"mm-b", "already watches `mm-b`"},
+	} {
+		got := packSkipDetail(alertConfig{Name: name, MMNamespace: tc.existing}, "mm-a")
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("existing %q: got %q, want it to contain %q", tc.existing, got, tc.want)
+		}
+	}
+}
+
+func TestMMNamespaceValidation(t *testing.T) {
+	base := alertConfig{Name: "mattermost-server--team-chan", Team: "team", Channel: "chan", AlertManagerURL: "http://am:9093", WebhookID: "abcdefghijklmnopqrstuvwxyz", Kind: kindPack, Pack: packReceiverSlug}
+	ok := base
+	ok.MMNamespace = "mattermost"
+	if err := ok.IsValid(); err != nil {
+		t.Fatalf("valid pack namespace rejected: %v", err)
+	}
+	bad := base
+	bad.MMNamespace = `mm"} or {x="`
+	if err := bad.IsValid(); err == nil {
+		t.Fatal("matcher-breaking namespace accepted")
+	}
+	runbook := alertConfig{Name: "high-cpu-usage--team-chan", Team: "team", Channel: "chan", AlertManagerURL: "http://am:9093", WebhookID: "abcdefghijklmnopqrstuvwxyz", MMNamespace: "mattermost"}
+	if err := runbook.IsValid(); err == nil {
+		t.Fatal("mmNamespace accepted on a runbook receiver")
 	}
 }

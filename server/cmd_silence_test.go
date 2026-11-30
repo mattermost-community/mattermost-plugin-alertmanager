@@ -344,3 +344,43 @@ func TestSilenceCreateCallsAlertmanagersConcurrently(t *testing.T) {
 		t.Fatalf("two 300ms Alertmanagers took %s; they were called one at a time", elapsed)
 	}
 }
+
+func TestPackSilenceScopesToReceiverNamespace(t *testing.T) {
+	configs := []alertConfig{
+		{Name: packReceiverSlug + "--team-a", AlertManagerURL: "http://am", Kind: kindPack, Pack: packReceiverSlug, MMNamespace: "mm-a"},
+		{Name: packReceiverSlug + "--team-b", AlertManagerURL: "http://am", Kind: kindPack, Pack: packReceiverSlug},
+	}
+	jobs := packSilenceJobs(configs)
+	if len(jobs) != 2 {
+		t.Fatalf("want one silence per pack receiver, got %+v", jobs)
+	}
+	scoped := []alertmanager.SilenceMatcher{{Name: "runbook"}, {Name: "namespace", Value: "mm-a"}}
+	if got := jobs[0].matchers[1:]; !slices.Equal(got, scoped) {
+		t.Fatalf("scoped pack matchers = %+v, want %+v", got, scoped)
+	}
+	if got := jobs[1].matchers[1:]; !slices.Equal(got, scoped[:1]) {
+		t.Fatalf("legacy pack matchers = %+v, want runbook only", got)
+	}
+}
+
+func TestSharedPackNamespace(t *testing.T) {
+	packA := alertConfig{Kind: kindPack, Pack: packReceiverSlug, MMNamespace: "mm-a"}
+	packB := alertConfig{Kind: kindPack, Pack: packReceiverSlug, MMNamespace: "mm-b"}
+	legacy := alertConfig{Kind: kindPack, Pack: packReceiverSlug}
+	runbook := alertConfig{Name: "high-cpu-usage--team-chan"}
+	for _, tc := range []struct {
+		name     string
+		carriers []alertConfig
+		want     string
+	}{
+		{"one scoped pack", []alertConfig{packA}, "mm-a"},
+		{"same namespace twice", []alertConfig{packA, packA}, "mm-a"},
+		{"two namespaces", []alertConfig{packA, packB}, ""},
+		{"legacy pack", []alertConfig{packA, legacy}, ""},
+		{"runbook carrier", []alertConfig{packA, runbook}, ""},
+	} {
+		if got := sharedPackNamespace(tc.carriers); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

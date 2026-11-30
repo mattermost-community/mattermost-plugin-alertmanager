@@ -516,19 +516,80 @@ func (p *Plugin) mattermostRulesFile(rc rulesContext, t *mattermostTarget) (*rul
 	return p.buildRules(spec)
 }
 
-// packRoutesYAML renders the live alertname route for each pack receiver, ready to
-// sit under `routes:`.
-func packRoutesYAML(entries []alertConfig) string {
-	if len(entries) == 0 {
-		return ""
-	}
+// packMatcher is one label matcher on a pack route or silence.
+type packMatcher struct {
+	name, value string
+	regex       bool
+}
+
+// packMatchers selects one pack receiver's alerts. `runbook=""` keeps out the
+// mattermost group's runbook alerts, one of which shares a name with a pack
+// alert. The namespace matcher keeps another install's pack out of this
+// channel; receivers saved before MMNamespace existed match every namespace.
+func packMatchers(ac alertConfig) ([]packMatcher, error) {
 	match, err := packAlertRegex()
 	if err != nil {
+		return nil, err
+	}
+	m := []packMatcher{{name: "alertname", value: match, regex: true}, {name: "runbook"}}
+	if ac.MMNamespace != "" {
+		m = append(m, packMatcher{name: "namespace", value: ac.MMNamespace})
+	}
+	return m, nil
+}
+
+// packSkipDetail explains why `config add` left an existing pack receiver
+// alone. A channel holds one pack, so it watches one namespace.
+func packSkipDetail(existing alertConfig, namespace string) string {
+	switch existing.MMNamespace {
+	case namespace:
+		return "already exists"
+	case "":
+		return fmt.Sprintf("already exists and matches every namespace. To scope it to `%s`, run `/alertmanager config remove %s` and add again", namespace, existing.Name)
+	default:
+		return fmt.Sprintf("this channel's pack already watches `%s`; one pack per channel, so use another channel for `%s`", existing.MMNamespace, namespace)
+	}
+}
+
+// unscopedPackNote warns about pack receivers that predate MMNamespace, or ""
+// when there are none.
+func unscopedPackNote(entries []alertConfig) string {
+	var names []string
+	for _, ac := range receiversOfKind(entries, kindPack) {
+		if ac.MMNamespace == "" {
+			names = append(names, "`"+ac.Name+"`")
+		}
+	}
+	if len(names) == 0 {
 		return ""
 	}
+	return fmt.Sprintf(":warning: Pack receiver %s matches every namespace, so it gets every install's pack alerts on this Alertmanager. "+
+		"To scope it, run `/alertmanager config remove <name>`, then `config add` again with `mm-namespace`.\n",
+		strings.Join(names, ", "))
+}
+
+// packRoutesYAML renders the live route for each pack receiver, ready to sit
+// under `routes:`.
+func packRoutesYAML(entries []alertConfig) string {
 	var b strings.Builder
 	for _, ac := range entries {
-		fmt.Fprintf(&b, "  - matchers: [alertname=~%q]\n", match)
+		matchers, err := packMatchers(ac)
+		if err != nil {
+			return ""
+		}
+		parts := make([]string, len(matchers))
+		for i, m := range matchers {
+			op := "="
+			if m.regex {
+				op = "=~"
+			}
+			parts[i] = fmt.Sprintf("%s%s%q", m.name, op, m.value)
+		}
+		if ac.MMNamespace == "" {
+			b.WriteString("  # No namespace matcher: this receiver predates mm-namespace, so it gets\n")
+			b.WriteString("  # every install's pack alerts. Remove it and add it again to scope it.\n")
+		}
+		fmt.Fprintf(&b, "  - matchers: [%s]\n", strings.Join(parts, ", "))
 		fmt.Fprintf(&b, "    receiver: %s\n", ac.Name)
 		b.WriteString("    continue: true\n")
 		b.WriteString("    group_by: ['alertname', 'namespace', 'pod']\n")

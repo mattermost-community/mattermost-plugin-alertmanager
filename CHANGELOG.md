@@ -20,11 +20,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * The `mattermost` group's five rules count per namespace. Summed across the cluster, a busy healthy install hid a broken one in another namespace, and the alert did not say which install it was.
 * With `mm-namespace`, the group's login failure, WebSocket drop and 5xx error rate rules are no longer dropped. They skip any namespace whose pack sees its install (the pack records `mattermost_alertmanager:pack_namespace` from that install's `up` series), so other installs on the cluster keep those alerts and the pack's install still pages once. A pack with a wrong `mm-name`, or without the installation label on the series, does not mute them.
 * The pack no longer describes itself as the Mattermost Operator's rules. It works with any released operator.
+* Pack receivers store their `mm-namespace`. The pack's route and silences match `namespace="<ns>"`, so two installs' packs on one Alertmanager stay in their own channels. Pack receivers from earlier versions match every namespace until you remove them and run `config add` again; `config view` and the plain routes from `format export` flag them.
+* The pack's route and silences match `runbook=""`, so the group's `MattermostWebSocketDrop`, which shares a name with the pack's, no longer posts in the pack's channel too. Re-export and apply the pack receiver to pick this up.
+* `MattermostHighLoginFailures` waits 2 minutes (`for: 2m`) before firing, so one burst of retries does not page.
+* The `mattermost` group's summaries drop the namespace cleanly when an alert has none, with no double space.
 
 ### Security
 
 * Quick-diagnostic commands strip leading dashes from label values. A forged alert with `pod="-shttps://attacker"` could otherwise turn a pasted `kubectl get pod -n <ns> <pod>` into `--server https://attacker` and send the engineer's token there.
-* A SiteURL containing characters that break markdown links, Alertmanager templates or quoted YAML (``( ) { } < > ' " ` \``, whitespace, any non-ASCII such as U+2028, or `?` and `#`) is no longer baked into runbook, icon, help, webhook and inventory links. The plugin uses the `CHANGE-ME` placeholder instead (`/alertmanager about` hides the inventory link) and logs one warning per bad value. IPv6 hosts such as `https://[::1]:8065` are still accepted.
+* A SiteURL containing characters that break markdown links, Alertmanager templates or quoted YAML (``( ) { } < > ' " ` \``, whitespace, any non-ASCII such as U+2028, or `?` and `#`) is no longer baked into runbook, icon, help, webhook and inventory links. The plugin uses the `CHANGE-ME` placeholder instead (`/alertmanager about` hides the inventory link) and logs one warning per bad value. IPv6 hosts such as `https://[::1]:8065` are still accepted. An internationalized host is converted to punycode and non-ASCII path bytes are percent-encoded first, so a valid SiteURL like `https://bücher.example/chat` is used as `https://xn--bcher-kva.example/chat`.
 * The help and runbook pages no longer render raw HTML from their markdown sources. None of the shipped pages used it; the screenshot notes in the quickstart source no longer ship as HTML comments.
 * CI pins the promtool image by digest as well as tag.
 

@@ -151,6 +151,26 @@ tests:
               summary: "Mattermost crimson 5xx error rate > 5% (50%)"
               description: "More than 5% of Mattermost API calls are returning server errors. Users see intermittent message and channel failures."
 
+  # A scrape without a namespace label must not leave a double space.
+  - name: MattermostHighErrorRate summary without a namespace
+    interval: 1m
+    input_series:
+      - series: 'mattermost_api_time_count{status_code="200"}'
+        values: "0+60x20"
+      - series: 'mattermost_api_time_count{status_code="500"}'
+        values: "0+60x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: MattermostHighErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: mattermost
+              runbook: mattermost-high-error-rate
+            exp_annotations:
+              summary: "Mattermost 5xx error rate > 5% (50%)"
+              description: "More than 5% of Mattermost API calls are returning server errors. Users see intermittent message and channel failures."
+
   - name: MattermostHighLoginFailures counts per namespace and skips pack namespaces
     interval: 1m
     input_series:
@@ -174,6 +194,16 @@ tests:
             exp_annotations:
               summary: "Mattermost crimson login failures spiking (20 failures in 10m)"
               description: "More than 10 failed login attempts accumulated in 10 minutes — investigate for credential stuffing or brute force."
+
+  - name: MattermostHighLoginFailures waits 2m before firing
+    interval: 1m
+    input_series:
+      - series: 'mattermost_login_logins_fail_total{namespace="crimson"}'
+        values: "0x5 30x20"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: MattermostHighLoginFailures
+        exp_alerts: []
 
   - name: MattermostWebSocketDrop stays quiet when a replaced pod keeps its connections
     interval: 1m
