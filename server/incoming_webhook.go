@@ -5,9 +5,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/net/idna"
 
 	"github.com/mattermost/mattermost/server/public/model"
 )
@@ -315,16 +321,87 @@ func (p *Plugin) runbookDefaultURL(slug string) string {
 	return fmt.Sprintf("%s/plugins/%s/public/runbooks/%s.html", p.siteURL(), Manifest.Id, slug)
 }
 
-// siteURL returns the configured Mattermost SiteURL with trailing
-// slash trimmed, or a clearly-bogus placeholder if SiteURL isn't set.
-// The placeholder shows up in rendered YAML so an admin pasting an
-// unconfigured system's output sees what's missing.
-func (p *Plugin) siteURL() string {
-	siteURL := "https://CHANGE-ME-mattermost-site-url"
-	if cfg := p.API.GetConfig(); cfg != nil && cfg.ServiceSettings.SiteURL != nil {
-		if trimmed := strings.TrimRight(*cfg.ServiceSettings.SiteURL, "/"); trimmed != "" {
-			siteURL = trimmed
+// safeSiteURL is an ASCII allowlist: it leaves out the characters that break
+// out of the markdown links, Alertmanager template text and quoted YAML the
+// SiteURL is baked into (( ) { } < > ' " ` \, whitespace), and all non-ASCII,
+// since YAML treats U+0085, U+2028 and U+2029 as line breaks. Mattermost's own
+// SiteURL validation accepts all of these. [ ] stay for IPv6 hosts. ? and #
+// are left out because every link appends /plugins/... to the SiteURL.
+var safeSiteURL = regexp.MustCompile(`^https?://[A-Za-z0-9._~:/\[\]@!$&*+,;=%-]+$`)
+
+const siteURLPlaceholder = "https://CHANGE-ME-mattermost-site-url"
+
+// normalizeSiteURL turns an internationalized host into punycode and
+// percent-encodes every path byte safeSiteURL would reject, so a valid SiteURL
+// such as https://chat.bücher.de/o'brien still gets real links. ? and # are
+// kept for safeSiteURL to reject, and so is a host that is not a valid domain.
+func normalizeSiteURL(raw string) string {
+	scheme, rest, ok := strings.Cut(raw, "://")
+	if !ok {
+		return raw
+	}
+	authority, tail := rest, ""
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		authority, tail = rest[:i], rest[i:]
+	}
+	u, err := url.Parse(scheme + "://" + authority)
+	if err != nil || u.Hostname() == "" {
+		return raw
+	}
+	host := u.Hostname()
+	if net.ParseIP(host) == nil {
+		if host, err = idna.Lookup.ToASCII(host); err != nil {
+			return raw
 		}
 	}
-	return siteURL
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port := u.Port(); port != "" {
+		host += ":" + port
+	}
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		host = authority[:at+1] + host
+	}
+
+	var b strings.Builder
+	for i := 0; i < len(tail); i++ {
+		c := tail[i]
+		if c < 0x20 || c == 0x7f {
+			return raw
+		}
+		if c == '?' || c == '#' || strings.IndexByte(siteURLPathBytes, c) >= 0 {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	return scheme + "://" + host + b.String()
+}
+
+// siteURLPathBytes are the path bytes safeSiteURL allows, minus [ ], which are
+// only for IPv6 hosts.
+const siteURLPathBytes = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~:/@!$&*+,;=%-"
+
+// siteURL returns the configured Mattermost SiteURL with trailing
+// slash trimmed, or a clearly-bogus placeholder if SiteURL is unset or
+// unsafe. The placeholder shows up in rendered YAML so an admin pasting
+// an unconfigured system's output sees what's missing.
+func (p *Plugin) siteURL() string {
+	cfg := p.API.GetConfig()
+	if cfg == nil || cfg.ServiceSettings.SiteURL == nil {
+		return siteURLPlaceholder
+	}
+	trimmed := normalizeSiteURL(strings.TrimRight(*cfg.ServiceSettings.SiteURL, "/"))
+	if trimmed == "" {
+		return siteURLPlaceholder
+	}
+	if !safeSiteURL.MatchString(trimmed) {
+		if prev := p.unsafeSiteURLWarned.Swap(trimmed); prev != trimmed {
+			p.API.LogWarn("SiteURL contains characters that are unsafe in generated links and Alertmanager config; using a placeholder until it is fixed",
+				"site_url", strconv.QuoteToASCII(trimmed))
+		}
+		return siteURLPlaceholder
+	}
+	return trimmed
 }

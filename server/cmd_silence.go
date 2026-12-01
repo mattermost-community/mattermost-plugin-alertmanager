@@ -244,10 +244,11 @@ func silencePlan(scope silenceScope, target string, configs []alertConfig) ([]si
 		if len(carriers) == 0 {
 			return nil, errors.New(alertNotInChannelMessage(target, configs))
 		}
-		return []silenceJob{{
-			configs:  carriers,
-			matchers: []alertmanager.SilenceMatcher{{Name: "alertname", Value: target}},
-		}}, nil
+		matchers := []alertmanager.SilenceMatcher{{Name: "alertname", Value: target}}
+		if ns := sharedPackNamespace(carriers); ns != "" {
+			matchers = append(matchers, alertmanager.SilenceMatcher{Name: "namespace", Value: ns})
+		}
+		return []silenceJob{{configs: carriers, matchers: matchers}}, nil
 	case silenceScopeGroup:
 		jobs, err := runbookSilenceJobs(groupRunbooksInChannel(target, configs), configs)
 		if err != nil {
@@ -290,18 +291,33 @@ func runbookSilenceJobs(slugs []string, configs []alertConfig) ([]silenceJob, er
 }
 
 func packSilenceJobs(configs []alertConfig) []silenceJob {
-	packs := receiversOfKind(configs, kindPack)
-	if len(packs) == 0 {
-		return nil
+	var jobs []silenceJob
+	for _, pack := range receiversOfKind(configs, kindPack) {
+		matchers, err := packMatchers(pack)
+		if err != nil {
+			return nil
+		}
+		job := silenceJob{configs: []alertConfig{pack}}
+		for _, m := range matchers {
+			job.matchers = append(job.matchers, alertmanager.SilenceMatcher{Name: m.name, Value: m.value, Regex: m.regex})
+		}
+		jobs = append(jobs, job)
 	}
-	regex, err := packAlertRegex()
-	if err != nil {
-		return nil
+	return jobs
+}
+
+// sharedPackNamespace returns the namespace when every carrier is a pack
+// receiver scoped to it, else "". Any other carrier gets the alert from every
+// namespace, so its silence must too.
+func sharedPackNamespace(carriers []alertConfig) string {
+	ns := ""
+	for i, c := range carriers {
+		if c.resolvedKind() != kindPack || c.MMNamespace == "" || (i > 0 && c.MMNamespace != ns) {
+			return ""
+		}
+		ns = c.MMNamespace
 	}
-	return []silenceJob{{
-		configs:  packs,
-		matchers: []alertmanager.SilenceMatcher{{Name: "alertname", Value: regex, Regex: true}},
-	}}
+	return ns
 }
 
 func groupRunbooksInChannel(group string, configs []alertConfig) []string {
