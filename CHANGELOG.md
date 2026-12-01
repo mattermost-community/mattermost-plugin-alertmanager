@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## [1.6.0](https://github.com/mattermost-community/mattermost-plugin-alertmanager/compare/v1.5.0...v1.6.0) (2026-12-01)
 
 ### Features
 
@@ -41,6 +41,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Documentation
 
 * The alert catalog lists all 17 pack alerts with their runbooks. `MattermostServerDown` fires when one pod's metrics endpoint is unscrapable, not when every pod is down.
+
+### Dependencies
+
+* **go:** `github.com/mattermost/mattermost/server/public` 0.4.4 to 0.6.1, `github.com/prometheus/alertmanager` 0.34.1 to 0.35.1, `github.com/prometheus/common` 0.72.1 to 0.74.0, `golang.org/x/net` v0.63.0 now a direct dependency, AWS SDK v2 minor updates
+* **actions:** `actions/setup-go` 7.0.0 to 7.1.0, `github/codeql-action` 4.39.1 to 4.39.5, `softprops/action-gh-release` 3.0.3 to 3.0.4, `anchore/scan-action` 7.4.2 to 7.4.3
 
 ## [1.5.0](https://github.com/mattermost-community/mattermost-plugin-alertmanager/compare/v1.4.17...v1.5.0) (2026-11-03)
 
