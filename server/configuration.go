@@ -158,6 +158,12 @@ type alertConfig struct {
 	// matches that set's alert names instead of a runbook slug.
 	Pack string `json:"pack,omitempty"`
 
+	// MMNamespace is the Mattermost namespace a pack receiver watches. Its
+	// route and silences match that namespace, so packs for two installs on
+	// one Alertmanager stay in their own channels. Receivers created before
+	// it existed leave it empty and match every namespace.
+	MMNamespace string `json:"mmNamespace,omitempty"`
+
 	// WebhookHostOverride lets a sysadmin pin a per-receiver host that
 	// takes precedence over the global WebhookHost setting at YAML
 	// render time. Set via /alertmanager config add webhook-host=<url>.
@@ -250,6 +256,16 @@ func (ac *alertConfig) IsValid() error {
 	}
 	if ac.resolvedKind() == kindPack && ac.Pack == "" {
 		return errors.New("a pack receiver must name its pack")
+	}
+	if ac.MMNamespace != "" {
+		if ac.resolvedKind() != kindPack {
+			return errors.New("mmNamespace is only for pack receivers")
+		}
+		// It lands in route and silence matchers, so it gets the same check
+		// as mm-namespace.
+		if err := validateCRDNamespace(ac.MMNamespace); err != nil {
+			return fmt.Errorf("mmNamespace: %w", err)
+		}
 	}
 	if ac.Team == "" {
 		return errors.New("must set team")

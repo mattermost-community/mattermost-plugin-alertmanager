@@ -1,8 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -23,6 +28,7 @@ var wantPackAlerts = []string{
 	"MattermostDBReplicaLag",
 	"MattermostDBWriterPoolEmpty",
 	"MattermostHighHTTPErrorRate",
+	"MattermostHighHTTPAuthErrorRate",
 	"MattermostLoginFailureSpike",
 	"MattermostWebSocketDrop",
 	"MattermostSearchDown",
@@ -80,9 +86,12 @@ func TestRenderMattermostOperatorRules(t *testing.T) {
 		"> 0.85",
 		"> 0.9",
 		"> 0.05",
+		"> 0.2\n",
 		"> 0.5",
 		"> 5\n",
+		"> 50\n",
 		"85% of limit",
+		"name: mattermost.coverage.mattermost-crimson",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("rendered rules missing %q", want)
@@ -93,6 +102,7 @@ func TestRenderMattermostOperatorRules(t *testing.T) {
 		Groups []struct {
 			Rules []struct {
 				Alert       string            `yaml:"alert"`
+				Record      string            `yaml:"record"`
 				Expr        string            `yaml:"expr"`
 				Labels      map[string]string `yaml:"labels"`
 				Annotations map[string]string `yaml:"annotations"`
@@ -105,6 +115,12 @@ func TestRenderMattermostOperatorRules(t *testing.T) {
 	var got []string
 	for _, g := range doc.Groups {
 		for _, r := range g.Rules {
+			if r.Record != "" {
+				if r.Record != packCoverageRecord || len(r.Labels) != 0 {
+					t.Errorf("unexpected recording rule %s %v", r.Record, r.Labels)
+				}
+				continue
+			}
 			got = append(got, r.Alert)
 			if strings.TrimSpace(r.Expr) == "" {
 				t.Errorf("%s has an empty expr", r.Alert)
@@ -218,13 +234,70 @@ func ruleAlertNames(t *testing.T, data []byte) []string {
 	var out []string
 	for _, g := range doc.Groups {
 		for _, r := range g.Rules {
-			out = append(out, r.Alert)
+			if r.Alert != "" {
+				out = append(out, r.Alert)
+			}
 		}
 	}
 	return out
 }
 
-func TestMattermostRulesFileMergesOperatorAlerts(t *testing.T) {
+// packCoverageRecord is the series the pack records for its namespace and the
+// group's overlapping rules exclude.
+const packCoverageRecord = "mattermost_alertmanager:pack_namespace"
+
+type ruleObject struct {
+	Kind     string `yaml:"kind"`
+	Metadata struct {
+		Name      string `yaml:"name"`
+		Namespace string `yaml:"namespace"`
+	} `yaml:"metadata"`
+	Spec struct {
+		Groups []struct {
+			Name  string `yaml:"name"`
+			Rules []struct {
+				Alert  string            `yaml:"alert"`
+				Record string            `yaml:"record"`
+				Expr   string            `yaml:"expr"`
+				Labels map[string]string `yaml:"labels"`
+			} `yaml:"rules"`
+		} `yaml:"groups"`
+	} `yaml:"spec"`
+}
+
+func decodeRuleObjects(t *testing.T, data []byte) []ruleObject {
+	t.Helper()
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	var objs []ruleObject
+	for {
+		var obj ruleObject
+		err := dec.Decode(&obj)
+		if errors.Is(err, io.EOF) {
+			return objs
+		}
+		if err != nil {
+			t.Fatalf("manifest is not valid YAML: %v\n%s", err, data)
+		}
+		objs = append(objs, obj)
+	}
+}
+
+func (o ruleObject) alerts() []string {
+	var out []string
+	for _, g := range o.Spec.Groups {
+		for _, r := range g.Rules {
+			if r.Alert != "" {
+				out = append(out, r.Alert)
+			}
+		}
+	}
+	return out
+}
+
+// The pack is its own PrometheusRule per namespace. The group's rules keep
+// covering every other install: they count per namespace and skip namespaces
+// carrying the pack's coverage marker, so rendering two packs never pages twice.
+func TestMattermostRulesFileSplitsPackPerNamespace(t *testing.T) {
 	p := rulesTestPlugin()
 	target := testTarget(t)
 
@@ -236,70 +309,85 @@ func TestMattermostRulesFileMergesOperatorAlerts(t *testing.T) {
 	if len(baseAlerts) != len(scaffoldSets[mattermostGroup]) || slices.Contains(baseAlerts, "MattermostServerDown") {
 		t.Fatalf("without mm-namespace want only the group's runbook rules, got %v", baseAlerts)
 	}
-
-	// The pack replaces these two built-in rules; keeping both would alert twice.
-	var keptAlerts []string
-	for _, a := range baseAlerts {
-		if a != "MattermostWebSocketDrop" && a != "MattermostHighLoginFailures" {
-			keptAlerts = append(keptAlerts, a)
-		}
-	}
-	wantTotal := len(keptAlerts) + len(defaultPackAlerts)
+	wantTotal := len(baseAlerts) + len(defaultPackAlerts)
 
 	crd, err := p.mattermostRulesFile(testRulesContext(formatCRD), &target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if crd.count != wantTotal {
-		t.Fatalf("count = %d, want %d", crd.count, wantTotal)
+	if crd.count != wantTotal || crd.name != packRuleObjectName("mattermost-crimson")+".yaml" {
+		t.Fatalf("name = %q count = %d, want %d", crd.name, crd.count, wantTotal)
 	}
-	var obj struct {
-		Kind     string `yaml:"kind"`
-		Metadata struct {
-			Name      string            `yaml:"name"`
-			Namespace string            `yaml:"namespace"`
-			Labels    map[string]string `yaml:"labels"`
-		} `yaml:"metadata"`
-		Spec struct {
-			Groups []struct {
-				Rules []struct {
-					Alert string `yaml:"alert"`
-				} `yaml:"rules"`
-			} `yaml:"groups"`
-		} `yaml:"spec"`
+	objs := decodeRuleObjects(t, crd.data)
+	if len(objs) != 2 {
+		t.Fatalf("want the group object and the pack object, got %d", len(objs))
 	}
-	if err = yaml.Unmarshal(crd.data, &obj); err != nil {
-		t.Fatalf("manifest is not valid YAML: %v", err)
+	group, pack := objs[0], objs[1]
+	if group.Metadata.Name != prometheusRuleObject+"-"+mattermostGroup || pack.Metadata.Name != prometheusRuleObject+"-mattermost-mattermost-crimson" {
+		t.Fatalf("object names = %q, %q", group.Metadata.Name, pack.Metadata.Name)
 	}
-	if obj.Kind != "PrometheusRule" || obj.Metadata.Namespace != "monitoring" || obj.Metadata.Name != prometheusRuleObject+"-"+mattermostGroup {
-		t.Fatalf("unexpected object: %+v", obj)
+	for _, o := range objs {
+		if o.Kind != "PrometheusRule" || o.Metadata.Namespace != "monitoring" {
+			t.Fatalf("unexpected object: %+v", o.Metadata)
+		}
 	}
-	var got []string
-	for _, g := range obj.Spec.Groups {
+	if !slices.Equal(group.alerts(), baseAlerts) {
+		t.Fatalf("group object = %v, want the same rules as without mm-namespace %v", group.alerts(), baseAlerts)
+	}
+	if !slices.Equal(pack.alerts(), defaultPackAlerts) {
+		t.Fatalf("pack object = %v, want %v", pack.alerts(), defaultPackAlerts)
+	}
+
+	marked := false
+	for _, g := range pack.Spec.Groups {
+		if !strings.HasSuffix(g.Name, ".mattermost-crimson") {
+			t.Errorf("pack group %q must end in its namespace so two packs can share a plain file", g.Name)
+		}
 		for _, r := range g.Rules {
-			got = append(got, r.Alert)
+			if r.Record != packCoverageRecord {
+				continue
+			}
+			marked = true
+			// Static labels would turn namespaces like `on` or `123` into YAML
+			// booleans and numbers; the marker takes its namespace from `up`.
+			if len(r.Labels) != 0 || !strings.Contains(r.Expr, `up{namespace="mattermost-crimson", installation_mattermost_com_installation="mattermost"}`) {
+				t.Errorf("the marker must come from the install's own up series: %s %v", r.Expr, r.Labels)
+			}
 		}
 	}
-	for _, want := range append(slices.Clone(keptAlerts), defaultPackAlerts...) {
-		if !slices.Contains(got, want) {
-			t.Errorf("merged manifest missing %s", want)
-		}
+	if !marked {
+		t.Fatal("the pack must record its namespace so the group's rules skip it")
 	}
-	seen := map[string]bool{}
-	for _, a := range got {
-		if seen[a] {
-			t.Errorf("alert %s is defined twice, so it would fire twice", a)
+	overlapping := map[string]bool{"MattermostHighLoginFailures": true, "MattermostWebSocketDrop": true, "MattermostHighErrorRate": true}
+	for _, g := range group.Spec.Groups {
+		for _, r := range g.Rules {
+			if !strings.Contains(r.Expr, "by (namespace") && !strings.Contains(r.Expr, "by (le, namespace") {
+				t.Errorf("%s must count per namespace: %s", r.Alert, r.Expr)
+			}
+			skips := strings.Contains(r.Expr, "unless on (namespace) "+packCoverageRecord)
+			if skips != overlapping[r.Alert] {
+				t.Errorf("%s skips pack namespaces = %v, want %v", r.Alert, skips, overlapping[r.Alert])
+			}
 		}
-		seen[a] = true
-	}
-	if slices.Contains(got, "MattermostHighLoginFailures") {
-		t.Error("MattermostHighLoginFailures is covered by MattermostLoginFailureSpike and must be dropped")
 	}
 	if packPlaceholder.MatchString(string(crd.data)) {
 		t.Fatal("manifest still carries a placeholder")
 	}
-	if !strings.Contains(crd.section(), "remove them from this file") || !strings.Contains(crd.section(), "ships these rules itself") {
-		t.Fatalf("section missing the operator hand-off:\n%s", crd.section())
+	if s := crd.section(); !strings.Contains(s, "two PrometheusRules") || !strings.Contains(s, "pages twice") || strings.Contains(s, "Operator") {
+		t.Fatalf("section should explain the two objects without leaning on the operator:\n%s", s)
+	}
+
+	other, err := newMattermostTarget("ops", "mm-ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := p.mattermostRulesFile(testRulesContext(formatCRD), &other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondObjs := decodeRuleObjects(t, second.data)
+	if secondObjs[0].Metadata.Name != group.Metadata.Name || secondObjs[1].Metadata.Name == pack.Metadata.Name {
+		t.Fatalf("a second namespace must reuse the group object and get its own pack object: %q %q", secondObjs[0].Metadata.Name, secondObjs[1].Metadata.Name)
 	}
 
 	plain, err := p.mattermostRulesFile(testRulesContext(formatStandard), &target)
@@ -309,8 +397,79 @@ func TestMattermostRulesFileMergesOperatorAlerts(t *testing.T) {
 	if strings.Contains(string(plain.data), "kind: PrometheusRule") || !strings.Contains(string(plain.data), "groups:") {
 		t.Fatalf("standard rules should be a bare groups file:\n%s", plain.data)
 	}
-	if n := len(ruleAlertNames(t, plain.data)); n != wantTotal {
-		t.Fatalf("standard merged file has %d alerts", n)
+	if n := len(ruleAlertNames(t, plain.data)); n != wantTotal || plain.name != crd.name {
+		t.Fatalf("standard file %q has %d alerts, want %d", plain.name, n, wantTotal)
+	}
+	if !strings.Contains(plain.section(), "copy only the groups ending in that namespace") {
+		t.Fatalf("standard section should say how to add a second namespace:\n%s", plain.section())
+	}
+	for _, f := range []*rulesFile{crd, plain} {
+		if !strings.Contains(f.section(), "replaces this install's pack") {
+			t.Fatalf("section should say a second CR in the namespace replaces the pack:\n%s", f.section())
+		}
+	}
+	if !strings.Contains(string(crd.data), "-f "+crd.name+"\n---\napiVersion: "+TargetPrometheusRuleAPIVersion+"\nkind: PrometheusRule\nmetadata:\n  name: "+group.Metadata.Name+"\n") {
+		t.Fatalf("the first object's apply comment must name the downloaded file %s:\n%s", crd.name, crd.data)
+	}
+}
+
+// twoNamespaceRules is a plain rules file for target with a second install's
+// pack groups copied in, as the DM tells users to do.
+func twoNamespaceRules(t *testing.T, target, second mattermostTarget) []byte {
+	t.Helper()
+	first, err := rulesTestPlugin().mattermostRulesFile(testRulesContext(formatStandard), &target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack, err := renderMattermostOperatorRules(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(first.data, strings.TrimPrefix(pack, "groups:\n")...)
+}
+
+func TestTwoNamespacesShareOnePlainRulesFile(t *testing.T) {
+	second, err := newMattermostTarget("ops", "mm-ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Groups []struct {
+			Name string `yaml:"name"`
+		} `yaml:"groups"`
+	}
+	if err = yaml.Unmarshal(twoNamespaceRules(t, testTarget(t), second), &doc); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, g := range doc.Groups {
+		if seen[g.Name] {
+			t.Errorf("group %q appears twice; Prometheus rejects the file", g.Name)
+		}
+		seen[g.Name] = true
+	}
+}
+
+// Namespaces YAML reads as numbers, booleans or null must still render a valid
+// PrometheusRule whose namespace stays a string.
+func TestPackRendersYAMLAmbiguousNamespaces(t *testing.T) {
+	for _, ns := range []string{"123", "0123", "on", "y", "null"} {
+		target, err := newMattermostTarget(ns, "")
+		if err != nil {
+			t.Fatalf("%s: %v", ns, err)
+		}
+		f, err := rulesTestPlugin().mattermostRulesFile(testRulesContext(formatCRD), &target)
+		if err != nil {
+			t.Fatalf("%s: %v", ns, err)
+		}
+		pack := decodeRuleObjects(t, f.data)[1]
+		for _, g := range pack.Spec.Groups {
+			for _, r := range g.Rules {
+				if r.Record == packCoverageRecord && !strings.Contains(r.Expr, `namespace="`+ns+`"`) {
+					t.Errorf("%s: marker lost its namespace: %s", ns, r.Expr)
+				}
+			}
+		}
 	}
 }
 
@@ -355,11 +514,12 @@ func packCRDSpecs() []crdReceiverSpec {
 	return []crdReceiverSpec{
 		{name: "ops-alerts-fallback", channel: "ops-alerts", secretName: "alertmanager-webhook-ops-alerts"},
 		{
-			slug:       packReceiverSlug,
-			name:       "mattermost-server--ops-alerts",
-			channel:    "ops-alerts",
-			secretName: "alertmanager-webhook-ops-alerts",
-			kind:       kindPack,
+			slug:        packReceiverSlug,
+			name:        "mattermost-server--ops-alerts",
+			channel:     "ops-alerts",
+			secretName:  "alertmanager-webhook-ops-alerts",
+			kind:        kindPack,
+			mmNamespace: "mattermost",
 		},
 	}
 }
@@ -397,34 +557,58 @@ func TestPackAlertmanagerConfig(t *testing.T) {
 	if route.Receiver != "ops-alerts-fallback" {
 		t.Fatalf("parent receiver = %q", route.Receiver)
 	}
-	if len(route.Matchers) != 1 || route.Matchers[0].Name != "alertname" || route.Matchers[0].MatchType != "=~" {
-		t.Fatalf("parent must gate on alertname, got %+v", route.Matchers)
+	// runbook="" keeps the group rule that shares MattermostWebSocketDrop's
+	// name out of the pack channel.
+	want := []string{"alertname=~", "runbook=", "namespace=mattermost"}
+	var got []string
+	for _, m := range route.Matchers {
+		v := m.Value
+		if m.MatchType == "=~" {
+			v = ""
+		}
+		got = append(got, m.Name+m.MatchType+v)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("parent matchers = %v, want %v", got, want)
 	}
 	if len(route.Routes) != 1 || route.Routes[0].Receiver != "mattermost-server--ops-alerts" {
 		t.Fatalf("sub-routes = %+v", route.Routes)
 	}
-	if route.Routes[0].Matchers[0].Value != route.Matchers[0].Value {
-		t.Fatal("sub-route and parent gate disagree on the alert names")
+	if !reflect.DeepEqual(route.Routes[0].Matchers, route.Matchers) {
+		t.Fatalf("sub-route %+v and parent %+v disagree", route.Routes[0].Matchers, route.Matchers)
 	}
 	if len(cr.Spec.Receivers) != 2 {
 		t.Fatalf("want fallback plus pack receiver, got %d", len(cr.Spec.Receivers))
 	}
-	if strings.Contains(out, "runbook") && strings.Contains(out, "name: runbook") {
-		t.Fatal("pack CR must not gate on a runbook label")
+}
+
+// Two packs watching different namespaces share one parent, so it keeps only
+// what they have in common and each sub-route does the namespace split.
+func TestPackCRDParentDropsMixedNamespaces(t *testing.T) {
+	specs := packCRDSpecs()
+	other := specs[1]
+	other.name, other.mmNamespace = "mattermost-server--ops-alerts-b", "mattermost-b"
+	out := renderAlertmanagerConfig("cr", "monitoring", "ops-alerts-fallback", append(specs, other))
+
+	parent, routes, _ := strings.Cut(out, "routes:")
+	if strings.Contains(parent, "name: namespace") {
+		t.Fatalf("parent must not pin one namespace:\n%s", parent)
+	}
+	for _, want := range []string{`{name: namespace, value: "mattermost", matchType: "="}`, `{name: namespace, value: "mattermost-b", matchType: "="}`} {
+		if !strings.Contains(routes, want) {
+			t.Errorf("sub-routes missing %s", want)
+		}
 	}
 }
 
 // A pack alert has no runbook label, and the pack receiver must still render the
-// shared severity colors and the description body.
+// shared severity colors and the description body, plus per-alert diagnostics.
 func TestPackReceiverRendersSharedBody(t *testing.T) {
 	out := renderCRDReceiver(packCRDSpecs()[1])
-	for _, want := range []string{`eq .CommonLabels.severity "critical"`, "danger", "good", "sendResolved: true", "**Description:**"} {
+	for _, want := range []string{`eq .CommonLabels.severity "critical"`, "danger", "good", "sendResolved: true", "**Description:**", "Quick diagnostics"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("pack receiver missing %q", want)
 		}
-	}
-	if strings.Contains(out, "Quick diagnostics") {
-		t.Error("a pack receiver has no runbook diagnostics")
 	}
 }
 
@@ -521,6 +705,14 @@ func TestWritePackRulesForPromtool(t *testing.T) {
 		if err = os.WriteFile(filepath.Join(dir, "mattermost-group-rules-"+name+".yaml"), merged.data, 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	second, err := newMattermostTarget("ops", "mm-ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	two := twoNamespaceRules(t, testTarget(t), second)
+	if err = os.WriteFile(filepath.Join(dir, "mattermost-two-namespaces.yaml"), two, 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -694,7 +886,9 @@ func TestDBReplicaLagIsOptIn(t *testing.T) {
 				t.Errorf("group %s is empty", g.Name)
 			}
 			for _, r := range g.Rules {
-				names = append(names, r.Alert)
+				if r.Alert != "" {
+					names = append(names, r.Alert)
+				}
 			}
 		}
 		return names
@@ -760,6 +954,79 @@ func TestExtractMattermostOptions(t *testing.T) {
 	}
 }
 
+func TestPackThresholdFlags(t *testing.T) {
+	rest, opts, err := extractMattermostOptions([]string{
+		"mattermost", "mm-http-error-percent=10", "mm-http-min-rps=0.5", "mm-auth-error-percent=30", "mm-auth-min-rps=2",
+		"mm-login-failure-percent=40", "mm-login-min-failures=10", "mm-login-spray-failures=200",
+		"mm-cpu-limit-percent=95", "mm-memory-limit-percent=80", "mm-db-replicas=true", "mm-db-replica-lag-seconds=30", "crd",
+	})
+	if err != nil || !opts.given || opts.thresholds == nil || !slices.Equal(rest, []string{"mattermost", "crd"}) {
+		t.Fatalf("rest=%v opts=%+v err=%v", rest, opts, err)
+	}
+	out, err := renderMattermostOperatorRules(testTarget(t).withOptions(opts))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		") > 0.1\n", "> 0.5\n", ") > 0.3\n", "> 2\n", ") > 0.4\n", "> 10\n", "> 200\n",
+		") > 0.95\n", ") > 0.8\n", "> 30\n", "401/403 rate > 30%", "over 200 failures", "95% of limit",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("rendered rules missing %q", want)
+		}
+	}
+
+	if _, opts, err = extractMattermostOptions([]string{"mattermost"}); err != nil || opts.thresholds != nil || opts.given {
+		t.Fatalf("no threshold flags must keep the defaults: %+v %v", opts, err)
+	}
+	if testTarget(t).withOptions(opts).thresholds != defaultPackThresholds {
+		t.Fatal("a target without threshold flags must use the defaults")
+	}
+
+	for _, bad := range []string{
+		"mm-http-error-percent=0", "mm-http-error-percent=101", "mm-cpu-limit-percent=8.5", "mm-auth-error-percent=x",
+		"mm-http-min-rps=-1", "mm-login-spray-failures=NaN", "mm-auth-min-rps=Inf", "mm-db-replica-lag-seconds=1e400",
+		`mm-login-min-failures=1"}`, "mm-cpu-limit-percent=100", "mm-login-min-failures=0", "mm-login-spray-failures=0.5",
+		"mm-http-min-rps=1000001", "mm-http-error-percent=", "mm-db-replicas=",
+	} {
+		if _, _, badErr := extractMattermostOptions([]string{bad}); badErr == nil {
+			t.Errorf("%s must be refused", bad)
+		}
+	}
+	for _, twice := range [][]string{
+		{"mm-cpu-limit-percent=90", "mm-cpu-limit-percent=95"},
+		{"mm-postgres-pod=true", "mm-postgres-pod=false"},
+	} {
+		if _, _, twiceErr := extractMattermostOptions(twice); twiceErr == nil || !strings.Contains(twiceErr.Error(), "more than once") {
+			t.Errorf("%v must be refused, got %v", twice, twiceErr)
+		}
+	}
+	if _, msg := parseFormatArgs([]string{"security", "mm-cpu-limit-percent=90"}); !strings.Contains(msg, "only apply") {
+		t.Fatalf("threshold flag on another group must be refused, got %q", msg)
+	}
+
+	_, opts, err = extractMattermostOptions([]string{"mm-http-min-rps=-0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err = renderMattermostOperatorRules(testTarget(t).withOptions(opts))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "-0") {
+		t.Fatal("-0 must render as 0")
+	}
+
+	help := packThresholdHelp()
+	th := defaultPackThresholds
+	for _, f := range th.flags() {
+		want := fmt.Sprintf("`%s` (%s)", strings.TrimSuffix(f.flag, "="), f.current())
+		if !strings.Contains(help, want) {
+			t.Errorf("help does not describe %s", want)
+		}
+	}
+}
+
 func TestParseFormatArgsPackOptions(t *testing.T) {
 	opts, msg := parseFormatArgs([]string{"mattermost", "mm-namespace=chat", "mm-db-replicas=true", "mm-postgres-pod=true", "crd"})
 	if msg != "" || !opts.mmOptions.dbReplicas || !opts.mmOptions.postgresPod {
@@ -784,16 +1051,79 @@ func TestFilterKeepsEachCommentWithItsAlert(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, _, err := filterPrometheusRules(string(raw), slugsWithoutPack(scaffoldSets[mattermostGroup]))
+	kept := slices.DeleteFunc(slices.Clone(scaffoldSets[mattermostGroup]), func(slug string) bool {
+		return slug == "mattermost-websocket-drop" || slug == "mattermost-high-login-failures" || slug == "mattermost-high-error-rate"
+	})
+	out, _, err := filterPrometheusRules(string(raw), kept)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(out, "MattermostHighLoginFailures") || strings.Contains(out, "MattermostWebSocketDrop") {
+	if strings.Contains(out, "MattermostHighLoginFailures") || strings.Contains(out, "MattermostWebSocketDrop") || strings.Contains(out, "MattermostHighErrorRate") {
 		t.Fatalf("dropped rules left comments behind:\n%s", out)
 	}
 	idx := strings.Index(out, "# MattermostDBSlowQuery")
 	alert := strings.Index(out, "- alert: MattermostDBSlowQuery")
 	if idx < 0 || alert < 0 || idx > alert {
 		t.Fatalf("MattermostDBSlowQuery lost its comment:\n%s", out)
+	}
+}
+
+func TestPackRoutesYAMLScopesNamespace(t *testing.T) {
+	scoped := alertConfig{Name: "mattermost-server--a", Kind: kindPack, Pack: packReceiverSlug, MMNamespace: "mm-a"}
+	legacy := alertConfig{Name: "mattermost-server--b", Kind: kindPack, Pack: packReceiverSlug}
+	out := packRoutesYAML([]alertConfig{scoped, legacy})
+
+	var routes []struct {
+		Matchers []string `yaml:"matchers"`
+		Receiver string   `yaml:"receiver"`
+	}
+	if err := yaml.Unmarshal([]byte(out), &routes); err != nil {
+		t.Fatalf("routes are not valid YAML: %v\n%s", err, out)
+	}
+	if len(routes) != 2 {
+		t.Fatalf("want two routes, got %d:\n%s", len(routes), out)
+	}
+	if got := routes[0].Matchers[1:]; !slices.Equal(got, []string{`runbook=""`, `namespace="mm-a"`}) {
+		t.Errorf("scoped route matchers = %v", got)
+	}
+	if got := routes[1].Matchers[1:]; !slices.Equal(got, []string{`runbook=""`}) {
+		t.Errorf("legacy route matchers = %v", got)
+	}
+	if !strings.Contains(out, "predates mm-namespace") {
+		t.Error("legacy route should carry the rescope note")
+	}
+}
+
+func TestPackSkipDetail(t *testing.T) {
+	name := "mattermost-server--team-chan"
+	for _, tc := range []struct {
+		existing, want string
+	}{
+		{"mm-a", "already exists"},
+		{"", "config remove " + name},
+		{"mm-b", "already watches `mm-b`"},
+	} {
+		got := packSkipDetail(alertConfig{Name: name, MMNamespace: tc.existing}, "mm-a")
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("existing %q: got %q, want it to contain %q", tc.existing, got, tc.want)
+		}
+	}
+}
+
+func TestMMNamespaceValidation(t *testing.T) {
+	base := alertConfig{Name: "mattermost-server--team-chan", Team: "team", Channel: "chan", AlertManagerURL: "http://am:9093", WebhookID: "abcdefghijklmnopqrstuvwxyz", Kind: kindPack, Pack: packReceiverSlug}
+	ok := base
+	ok.MMNamespace = "mattermost"
+	if err := ok.IsValid(); err != nil {
+		t.Fatalf("valid pack namespace rejected: %v", err)
+	}
+	bad := base
+	bad.MMNamespace = `mm"} or {x="`
+	if err := bad.IsValid(); err == nil {
+		t.Fatal("matcher-breaking namespace accepted")
+	}
+	runbook := alertConfig{Name: "high-cpu-usage--team-chan", Team: "team", Channel: "chan", AlertManagerURL: "http://am:9093", WebhookID: "abcdefghijklmnopqrstuvwxyz", MMNamespace: "mattermost"}
+	if err := runbook.IsValid(); err == nil {
+		t.Fatal("mmNamespace accepted on a runbook receiver")
 	}
 }
