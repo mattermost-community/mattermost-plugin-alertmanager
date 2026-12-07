@@ -4,7 +4,7 @@ go 1.26.11
 
 require (
 	github.com/cenkalti/backoff/v4 v4.3.0
-	github.com/go-openapi/strfmt v0.27.4
+	github.com/go-openapi/strfmt v0.27.5
 	github.com/hako/durafmt v0.0.0-20210608085754-5c1018a4e16b
 	github.com/mattermost/mattermost/server/public v0.6.1
 	github.com/prometheus/alertmanager v0.35.1
